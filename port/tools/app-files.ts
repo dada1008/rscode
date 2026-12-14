@@ -223,6 +223,10 @@ export async function rebuildNativeModule(file: string, app: string, copiedEntri
 	cpSync(join(copiedEntries.get(entryId)!, 'node_modules'), nodeModules, { recursive: true, dereference: true });
 	let packageDir = dirname(join(nodeModules, ...rest));
 	while (!existsSync(join(packageDir, 'binding.gyp'))) {
+		if (packageDir === nodeModules || packageDir === dirname(packageDir)) {
+			rmSync(scratch, { recursive: true, force: true });
+			throw new Error(`no binding.gyp for ${relative(app, file)}; rebuild from source or provide a compatible module`);
+		}
 		packageDir = dirname(packageDir);
 	}
 	const nodeGyp = await installNodeGyp();

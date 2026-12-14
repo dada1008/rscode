@@ -1,0 +1,58 @@
+#!/bin/bash
+# Build on a modern macOS host of the same architecture as the target.
+# Requires the normal RSCode build dependencies plus Python 3 and make.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+[[ $(uname -s) == Darwin ]] || { echo 'Run on a modern macOS build host' >&2; exit 1; }
+root=$PWD
+work="$root/native/target/monterey-sources"
+mkdir -p "$work"
+node="$work/node"
+ghostty="$work/ghostty"
+node_commit=5ce7963b998f5e944b6f18def1dbe23e7e2e164d # Node v24.24.0
+ghostty_commit=573c4a21e02311ae87844af26b6a7a179f82858e
+checkout() {
+  local dir=$1 url=$2 sha=$3
+  if [[ ! -d "$dir/.git" ]]; then
+    git init "$dir"
+    git -C "$dir" remote add origin "$url"
+    git -C "$dir" fetch --depth 1 origin "$sha"
+    git -C "$dir" checkout --detach "$sha"
+  fi
+  [[ $(git -C "$dir" rev-parse HEAD) == "$sha" ]] || { echo "Unexpected checkout: $dir" >&2; exit 1; }
+}
+checkout "$node" https://github.com/nodejs/node.git "$node_commit"
+checkout "$ghostty" https://github.com/ghostty-org/ghostty.git "$ghostty_commit"
+# Apply the upstream Ghostty VT-only deployment fix to the pinned version, preserving the ABI.
+patch="$root/port/patches/ghostty-macos-vt-minimum.patch"
+if git -C "$ghostty" apply --check "$patch"; then
+  git -C "$ghostty" apply "$patch"
+elif ! git -C "$ghostty" apply --reverse --check "$patch"; then
+  echo 'Ghostty backport does not apply cleanly' >&2; exit 1
+fi
+# The binding's normal fetch applies VS16; a local override bypasses that step.
+python3 - "$node" "$ghostty" <<'PY'
+from pathlib import Path
+import sys
+def change(path, before, after):
+    text = path.read_text()
+    if text.count(after) == 1 and before not in text:
+        return
+    if text.count(before) != 1:
+        raise SystemExit(f"Unexpected source: {path}")
+    path.write_text(text.replace(before, after))
+node, ghostty = map(Path, sys.argv[1:])
+change(node / "common.gypi",
+       "'MACOSX_DEPLOYMENT_TARGET': '13.5',       # -mmacosx-version-min=13.5",
+       "'MACOSX_DEPLOYMENT_TARGET': '12.0',       # -mmacosx-version-min=12.0")
+change(ghostty / "src/terminal/Terminal.zig",
+       "const emoji = prev_props.grapheme_break == .extended_pictographic;",
+       "const emoji = prev_props.grapheme_break == .extended_pictographic or prev_props.grapheme_break == .emoji_modifier_base;")
+PY
+export MACOSX_DEPLOYMENT_TARGET=12.0
+export GHOSTTY_SOURCE_DIR="$ghostty"
+# Node must be built from source; its official binary has minos 13.5.
+(cd "$node" && ./configure && make -j"${JOBS:-$(sysctl -n hw.logicalcpu)}")
+"$node/out/Release/node" --version
+(cd native && cargo gc build --release --locked -p app)
+echo "Build complete. Package with MONTEREY=1 MONTEREY_NODE_SOURCE=$node port/tools/package-app"

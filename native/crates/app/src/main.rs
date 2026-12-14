@@ -176,7 +176,15 @@ fn main() -> anyhow::Result<()> {
     if args.get(1).is_some_and(|arg| arg == update::install::APPLY_UPDATE) {
         return update::install::apply_update(&args[2..]);
     }
-    let runtime = if args.iter().any(|arg| arg == "--node") { Runtime::Node } else { Runtime::Bun };
+    // The opt-in Monterey bundle ships Node 24 instead of Bun. Choose the sibling
+    // runtime, not PATH, so launching from Finder works without shell configuration.
+    #[cfg(target_os = "macos")]
+    let node_only_bundle = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| {
+        dir.join("node").is_file() && !dir.join("bun").is_file()
+    })).unwrap_or(false);
+    #[cfg(not(target_os = "macos"))]
+    let node_only_bundle = false;
+    let runtime = if node_only_bundle || args.iter().any(|arg| arg == "--node") { Runtime::Node } else { Runtime::Bun };
     let flag_value = |flag: &str| args.iter().position(|arg| arg == flag).and_then(|i| args.get(i + 1)).cloned();
     let user_data = match flag_value("--user-data-dir") {
         Some(dir) => PathBuf::from(dir),
