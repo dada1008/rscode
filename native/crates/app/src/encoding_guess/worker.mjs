@@ -81,7 +81,7 @@ function decodeLosslessly(buffer, encodings, allowIncompleteEnd) {
 }
 
 let buffered = '';
-for await (const chunk of Bun.stdin.stream()) {
+for await (const chunk of process.stdin) {
 	buffered += new TextDecoder().decode(chunk);
 	let newline;
 	while ((newline = buffered.indexOf('\n')) >= 0) {

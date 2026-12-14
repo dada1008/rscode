@@ -5,7 +5,8 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 [[ $(uname -s) == Darwin ]] || { echo 'Run on a modern macOS build host' >&2; exit 1; }
 root=$PWD
-work="$root/native/target/monterey-sources"
+work="${MONTEREY_BUILD_DIR:-$root/native/target/monterey-sources}"
+[[ "$work" = /* ]] || { echo "MONTEREY_BUILD_DIR must be absolute" >&2; exit 1; }
 mkdir -p "$work"
 node="$work/node"
 ghostty="$work/ghostty"
@@ -54,5 +55,11 @@ export GHOSTTY_SOURCE_DIR="$ghostty"
 # Node must be built from source; its official binary has minos 13.5.
 (cd "$node" && ./configure && make -j"${JOBS:-$(sysctl -n hw.logicalcpu)}")
 "$node/out/Release/node" --version
-(cd native && cargo gc build --release --locked -p app)
+if [[ ${CI:-} == true ]]; then
+  # Keep source and headers; Node's intermediate objects are not needed by node-gyp.
+  rm -rf "$node/out/Release/obj.target" "$node/out/Release/obj"
+  (cd native && cargo build --release --locked -p app)
+else
+  (cd native && cargo gc build --release --locked -p app)
+fi
 echo "Build complete. Package with MONTEREY=1 MONTEREY_NODE_SOURCE=$node port/tools/package-app"

@@ -1,0 +1,137 @@
+name: Monterey Build (Experimental)
+
+# Native builds on modern macOS hosts; these are test artifacts, not releases.
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Target CPU architecture
+        type: choice
+        options:
+          - both
+          - x64
+          - arm64
+        default: both
+  pull_request:
+    paths:
+      - '.github/workflows/macos-monterey.yml'
+      - '.github/actions/setup/**'
+      - 'port/tools/macos-monterey*'
+      - 'port/tools/package-app'
+      - 'port/tools/app-files.ts'
+      - 'port/patches/ghostty-macos-vt-minimum.patch'
+      - 'native/crates/app/src/encoding_guess*'
+      - 'native/crates/app/src/encoding_guess/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/macos-monterey.yml'
+      - '.github/actions/setup/**'
+      - 'port/tools/macos-monterey*'
+      - 'port/tools/package-app'
+      - 'port/tools/app-files.ts'
+      - 'port/patches/ghostty-macos-vt-minimum.patch'
+      - 'native/crates/app/src/encoding_guess*'
+      - 'native/crates/app/src/encoding_guess/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monterey-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Monterey Node 24 (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'x64' && 'macos-26-intel' || 'macos-26' }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.architecture == 'x64' && '["x64"]' || inputs.architecture == 'arm64' && '["arm64"]' || '["x64","arm64"]') }}
+    env:
+      # Release debug symbols and excessive parallel jobs can exhaust hosted runner resources.
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+      CARGO_BUILD_JOBS: 2
+      JOBS: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check runner and Xcode
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            x64) test "$(uname -m)" = x86_64 ;;
+            arm64) test "$(uname -m)" = arm64 ;;
+          esac
+          sw_vers
+          xcodebuild -version
+          xcrun --show-sdk-version
+          df -h .
+          echo "MONTEREY_BUILD_DIR=$RUNNER_TEMP/monterey-sources" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup
+        with:
+          upstream-mode: full
+          build-exthost: 'true'
+          macos-package: 'true'
+          rust-cache-job: monterey-release
+          save-rust-cache: 'true'
+      - name: Compatibility parser tests
+        run: bun test port/tools/macos-monterey.test.ts
+      - name: Build Node 24 and RSCode
+        run: |
+          set -euo pipefail
+          port/tools/macos-monterey-build
+          df -h .
+      - name: Package and validate
+        env:
+          MONTEREY: '1'
+          MONTEREY_TEST_PACKAGE: '1'
+          ARCH: ${{ matrix.arch }}
+          IDENTITY: '-'
+          NOTARIZE: '0'
+        run: |
+          set -euo pipefail
+          export MONTEREY_NODE_SOURCE="$MONTEREY_BUILD_DIR/node"
+          export REF="$PWD/upstream"
+          export VSCODE_GPUI_EXTENSIONS="$REF/extensions"
+          port/tools/package-app
+          app="$PWD/native/target/RSCode-Monterey.app"
+          codesign --verify --deep --strict "$app"
+          test ! -e "$app/Contents/MacOS/bun"
+          "$app/Contents/MacOS/node" --version | grep '^v24\.'
+          test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = 12.0
+          "$app/Contents/MacOS/node" -e 'const p = require(process.argv[1]); if (p.updateUrl) process.exit(1)' "$app/Contents/Resources/app/product.json"
+      - name: Smoke test bundled Node and extension host
+        run: |
+          set -euo pipefail
+          app="$PWD/native/target/RSCode-Monterey.app"
+          # Exercise the actual worker with Node, not the build host's Bun or Node.
+          answer=$(printf '%s\n' '{"bytes":"a440afeba4a4a4e50a","candidates":["cp950"]}' | VSCODE_NODE_MODULES="$app/Contents/Resources/app/node_modules" "$app/Contents/MacOS/node" --input-type=module --eval "$(cat native/crates/app/src/encoding_guess/worker.mjs)")
+          test "$answer" = '{"encoding":"cp950"}'
+          env -u VSCODE_GPUI_EXTENSIONS APP="$app/Contents/MacOS/rscode" port/tools/linux/smoke
+      - name: Prepare download and checksum
+        run: |
+          set -euo pipefail
+          mkdir -p monterey-artifact
+          shopt -s nullglob
+          zips=(native/target/RSCode-*-darwin-*-monterey-node24.zip)
+          test "${#zips[@]}" -eq 1
+          cp "${zips[0]}" monterey-artifact/
+          (cd monterey-artifact && shasum -a 256 ./*.zip > SHA256SUMS)
+          {
+            echo '### Experimental Monterey artifact'
+            echo 'Built and smoke-tested on modern macOS; actual Monterey 12.7.6 runtime validation is pending.'
+            echo 'Ad-hoc signed, not notarized. No release or update feed published.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RSCode-Monterey-Node24-${{ matrix.arch }}
+          path: monterey-artifact/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

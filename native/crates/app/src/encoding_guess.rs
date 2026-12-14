@@ -1,5 +1,5 @@
 //! `files.autoGuessEncoding` (encoding.ts `detectEncodingFromBuffer` with `autoGuessEncoding`): a file without a BOM
-//! or UTF-16 zero bytes is guessed by upstream's jschardet in a Bun worker (encoding_guess/worker.mjs), started on
+//! or UTF-16 zero bytes is guessed by upstream's jschardet in a JavaScript worker (encoding_guess/worker.mjs), started on
 //! the first guess and kept for the process.
 
 use std::io::{BufRead, BufReader, Write};
@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 const GUESS_MAX_BYTES: usize = 512 * 128;
 
 static APP_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static RUNTIME: OnceLock<exthost::Runtime> = OnceLock::new();
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 
 struct Worker {
@@ -25,6 +26,11 @@ struct Worker {
 
 pub fn set_app_root(root: &Path) {
     let _ = APP_ROOT.set(root.to_path_buf());
+}
+
+/// Use the same runtime as the extension host; library tests default to Bun.
+pub fn set_runtime(runtime: exthost::Runtime) {
+    let _ = RUNTIME.set(runtime);
 }
 
 /// The encoding `detectEncodingFromBuffer` reports for a resource: its BOM or UTF-16 zero bytes, else jschardet's
@@ -63,7 +69,11 @@ fn guess(bytes: &[u8], candidates: Option<Value>) -> Option<String> {
 }
 
 fn start_worker(app_root: &Path) -> std::io::Result<Worker> {
-    let mut command = Command::new(exthost::Runtime::Bun.executable());
+    let runtime = RUNTIME.get().copied().unwrap_or(exthost::Runtime::Bun);
+    let mut command = Command::new(runtime.executable());
+    if runtime == exthost::Runtime::Node {
+        command.arg("--input-type=module");
+    }
     command
         .args(["--eval", include_str!("encoding_guess/worker.mjs")])
         .env("VSCODE_NODE_MODULES", app_root.join("node_modules"))
