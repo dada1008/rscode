@@ -14,11 +14,12 @@ import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, stat
 import { dirname, join, relative } from 'node:path';
 import { buildProduct, copyAppFiles, displayVersion, rebuildNativeModule, writeFeedEntries } from './app-files.ts';
 import { vscodeSrc } from './vscode-src.ts';
+import { assertMontereyMachO } from './macos-monterey.ts';
 
 const root = process.cwd();
 const ref = process.env.REF ?? join(process.env.HOME!, 'Developer/vscode-ref-1.150.0');
 const extensionsDir = process.env.VSCODE_GPUI_EXTENSIONS ?? join(ref, 'extensions');
-const out = process.env.OUT ?? join(root, 'native/target/RSCode.app');
+const out = process.env.OUT ?? join(root, process.env.MONTEREY === '1' ? 'native/target/RSCode-Monterey.app' : 'native/target/RSCode.app');
 const identity = process.env.IDENTITY ?? '-';
 // VS Code's target platform names (darwin-arm64, darwin-x64), as stores/mod.rs CURRENT_TARGET_PLATFORM and the update feeds.
 const platform = process.platform;
@@ -29,6 +30,27 @@ if (arch !== 'arm64' && arch !== 'x64') {
 }
 const rustTarget = arch === 'x64' ? 'x86_64-apple-darwin' : 'aarch64-apple-darwin';
 const machOArch = arch === 'x64' ? 'x86_64' : 'arm64';
+// Opt-in local build: the official Bun and Node 24 binaries do not support Monterey.
+const monterey = process.env.MONTEREY === '1';
+const nodeSource = process.env.MONTEREY_NODE_SOURCE;
+const runtimeName = monterey ? 'node' : 'bun';
+let nodeVersion: string | undefined;
+if (monterey) {
+	if (platform !== 'darwin' || arch !== hostArch || !nodeSource || !nodeSource.startsWith('/')) {
+		throw new Error('MONTEREY=1 needs a native macOS build and absolute MONTEREY_NODE_SOURCE (see docs/macos-monterey.md)');
+	}
+	process.env.MACOSX_DEPLOYMENT_TARGET = '12.0';
+	const node = join(nodeSource, 'out/Release/node');
+	await assertMontereyMachO(node, machOArch);
+	nodeVersion = (await Bun.$`${node} -p process.versions.node`.text()).trim();
+	if (!/^24\.\d+\.\d+$/.test(nodeVersion)) {
+		throw new Error(`Monterey requires Node 24, got ${nodeVersion}`);
+	}
+	const linked = (await Bun.$`otool -L ${node}`.text()).split('\n').slice(1).map(line => line.trim()).filter(Boolean);
+	if (linked.some(line => !line.startsWith('/usr/lib/') && !line.startsWith('/System/Library/'))) {
+		throw new Error('Monterey Node must be self-contained (no Homebrew/MacPorts or other non-system dylibs)');
+	}
+}
 // A stale bundle ships extension host code without the current patches (a mirror's out-exthost from an older sync).
 // shortcut: compares with the port's inputs only, not the VS Code tree's src, which is pinned to the release tag.
 const bundleTime = statSync('out-exthost/bootstrap-exthost.js').mtimeMs;
@@ -38,6 +60,8 @@ if (newerInputs.length) {
 	throw new Error(`out-exthost is older than ${newerInputs.join(', ')}: run port/tools/build-exthost`);
 }
 const product = await buildProduct();
+// A legacy package must never replace itself with an incompatible upstream release.
+if (monterey) delete product.updateUrl;
 const version = product.version;
 
 rmSync(out, { recursive: true, force: true });
@@ -47,7 +71,12 @@ mkdirSync(join(contents, 'MacOS'), { recursive: true });
 mkdirSync(app, { recursive: true });
 
 cpSync(arch === hostArch ? 'native/target/release/rscode' : `native/target/${rustTarget}/release/rscode`, join(contents, 'MacOS/rscode'));
-cpSync(arch === hostArch ? realpathSync(Bun.which('bun')!) : await downloadBun(), join(contents, 'MacOS/bun'));
+if (monterey) {
+	cpSync(join(nodeSource!, 'out/Release/node'), join(contents, 'MacOS/node'));
+	cpSync(join(nodeSource!, 'LICENSE'), join(app, 'Node-LICENSE.txt'));
+} else {
+	cpSync(arch === hostArch ? realpathSync(Bun.which('bun')!) : await downloadBun(), join(contents, 'MacOS/bun'));
+}
 // gulpfile.vscode.ts: the shell command's script, with the app binary for Electron's (cli.rs takes the CLI part).
 const shellCommand = readFileSync(join(vscodeSrc, 'resources/darwin/bin/code.sh'), 'utf8').replaceAll('@@APPNAME@@', product.applicationName).replaceAll('@@NAME@@', 'rscode');
 mkdirSync(join(app, 'bin'));
@@ -65,16 +94,22 @@ for (const line of (await Bun.$`find ${contents} -type f -print0 | xargs -0 file
 }
 // The packages' native modules were built for the host by pnpm install: another arch's are rebuilt from their source.
 for (const file of machO.filter(file => file.endsWith('.node'))) {
-	if ((await Bun.$`lipo -archs ${file}`.text()).trim() !== machOArch) {
-		await rebuildNativeModule(file, app, copiedEntries, [`--arch=${arch}`]);
+	if (monterey || (await Bun.$`lipo -archs ${file}`.text()).trim() !== machOArch) {
+		const args = [`--arch=${arch}`];
+		// Match the embedded Node 24 ABI and use the locally patched headers, not official 13.5-targeted headers.
+		if (monterey) args.push(`--target=${nodeVersion}`, `--nodedir=${nodeSource}`);
+		await rebuildNativeModule(file, app, copiedEntries, args, monterey);
+		if (!existsSync(file)) continue;
 		// kerberos's binding.gyp builds x86_64 and arm64 on an arm64 host.
 		if ((await Bun.$`lipo -archs ${file}`.text()).trim() !== machOArch) {
 			await Bun.$`lipo ${file} -thin ${machOArch} -output ${file}`;
 		}
 	}
 }
+// A rebuild may legitimately remove a module with no sources for this OS.
+const presentMachO = machO.filter(file => existsSync(file));
 const wrongArch = [];
-for (const file of machO) {
+for (const file of presentMachO) {
 	const archs = (await Bun.$`lipo -archs ${file}`.text()).trim();
 	if (archs !== machOArch) {
 		wrongArch.push(`${relative(out, file)} (${archs})`);
@@ -82,6 +117,10 @@ for (const file of machO) {
 }
 if (wrongArch.length) {
 	throw new Error(`not ${machOArch}: ${wrongArch.join(', ')}`);
+}
+
+if (monterey) {
+	for (const file of presentMachO) await assertMontereyMachO(file, machOArch);
 }
 
 // Info.plist: the reference build's document types (build/lib/electron.ts), the port's names and URL protocol.
@@ -101,8 +140,8 @@ const plist = {
 	CFBundleDocumentTypes: reference.CFBundleDocumentTypes,
 	CFBundleURLTypes: [{ CFBundleTypeRole: 'Viewer', CFBundleURLName: product.nameLong, CFBundleURLSchemes: [product.urlProtocol] }],
 	LSApplicationCategoryType: 'public.app-category.developer-tools',
-	// libghostty-vt builds for macOS 13.0 at the least: Ghostty's Config.zig forces it on a macOS host.
-	LSMinimumSystemVersion: '13.0',
+	// Normal builds retain the upstream floor; the Monterey build checks every Mach-O first.
+	LSMinimumSystemVersion: monterey ? '12.0' : '13.0',
 	NSHighResolutionCapable: true,
 	NSSupportsAutomaticGraphicsSwitching: true,
 	NSPrincipalClass: 'NSApplication',
@@ -133,14 +172,14 @@ writeFileSync(entitlements, `<?xml version="1.0" encoding="UTF-8"?>
 <key>com.apple.security.cs.disable-library-validation</key><true/>
 </dict></plist>
 `);
-const binaries = machO.filter(file => file.startsWith(app));
+const binaries = presentMachO.filter(file => file.startsWith(app));
 const timestamp = identity === '-' ? '--timestamp=none' : '--timestamp';
 // The Developer ID key sits in the login keychain, which stays locked in an ssh session (errSecInternalComponent):
 // signing with it runs as a script opened in the GUI session.
 const keychain = identity === '-' ? '' : `--keychain ${shellQuote(join(process.env.HOME!, 'Library/Keychains/login.keychain-db'))}`;
 const sign = (paths: string[], withEntitlements: boolean) =>
 	`codesign --force ${timestamp} --options runtime ${keychain} --sign ${shellQuote(identity)} ${withEntitlements ? `--entitlements ${shellQuote(entitlements)}` : ''} ${paths.map(shellQuote).join(' ')}`;
-const commands = [...(binaries.length ? [sign(binaries, false)] : []), sign([join(contents, 'MacOS/bun')], true), sign([out], true)];
+const commands = [...(binaries.length ? [sign(binaries, false)] : []), sign([join(contents, 'MacOS', runtimeName)], true), sign([out], true)];
 const signed = identity === '-' ? await Bun.$`bash -ec ${commands.join('\n')}`.nothrow() : await inGuiSession('sign', commands);
 rmSync(entitlements);
 if (signed.exitCode !== 0) {
@@ -168,7 +207,7 @@ const verify = await Bun.$`codesign --verify --deep --strict --verbose=2 ${out}`
 console.log(`${out}: ${binaries.length + 2} signatures as ${identity}, codesign --verify ${verify.exitCode === 0 ? 'ok' : 'failed'}`);
 console.log(verify.stderr.toString().trim());
 if (verify.exitCode === 0) {
-	const zip = join(dirname(out), `RSCode-${displayVersion(product)}-${platform}-${arch}.zip`);
+	const zip = join(dirname(out), `RSCode-${displayVersion(product)}-${platform}-${arch}${monterey ? '-monterey-node24' : ''}.zip`);
 	rmSync(zip, { force: true });
 	// Without --norsrc --noextattr ditto stores each file's xattrs as `._` files inside the app; unzippers other than
 	// Archive Utility write them out and break the seal: "RSCode is damaged" (issue 29).
@@ -176,7 +215,7 @@ if (verify.exitCode === 0) {
 	if ((await Bun.$`zipinfo -1 ${zip}`.text()).split('\n').some((entry) => entry.split('/').at(-1)!.startsWith('._'))) {
 		throw new Error(`${zip} holds AppleDouble ._ files`);
 	}
-	await writeFeedEntries(zip, product, platform, arch);
+	if (!monterey) await writeFeedEntries(zip, product, platform, arch);
 }
 const size = (await Bun.$`du -sh ${out}`.text()).split('\t')[0];
 console.log(`size ${size}`);

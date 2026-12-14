@@ -216,13 +216,17 @@ async function crateNotices(crate: string) {
 // source .pnpm entry's node_modules with the links resolved: gyp writes makefiles for node-addon-api's gyp targets
 // relative to the package. `nodeGypArgs` adds the target, e.g. ['--arch=x64']. A module the source builds nothing
 // for is deleted.
-export async function rebuildNativeModule(file: string, app: string, copiedEntries: Map<string, string>, nodeGypArgs: string[]) {
+export async function rebuildNativeModule(file: string, app: string, copiedEntries: Map<string, string>, nodeGypArgs: string[], requireOutput = false) {
 	const [entryId, , ...rest] = relative(join(app, 'node_modules/.pnpm'), file).split('/');
 	const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'rscode-native-')));
 	const nodeModules = join(scratch, 'node_modules');
 	cpSync(join(copiedEntries.get(entryId)!, 'node_modules'), nodeModules, { recursive: true, dereference: true });
 	let packageDir = dirname(join(nodeModules, ...rest));
 	while (!existsSync(join(packageDir, 'binding.gyp'))) {
+		if (packageDir === nodeModules || packageDir === dirname(packageDir)) {
+			rmSync(scratch, { recursive: true, force: true });
+			throw new Error(`no binding.gyp for ${relative(app, file)}; rebuild from source or provide a compatible module`);
+		}
 		packageDir = dirname(packageDir);
 	}
 	const nodeGyp = await installNodeGyp();
@@ -232,6 +236,9 @@ export async function rebuildNativeModule(file: string, app: string, copiedEntri
 	if (existsSync(built)) {
 		cpSync(built, file);
 		console.log(`rebuilt ${relative(app, file)}`);
+	} else if (requireOutput) {
+		rmSync(scratch, { recursive: true, force: true });
+		throw new Error(`native rebuild did not produce ${relative(app, file)}; Monterey package cannot silently omit a module`);
 	} else {
 		rmSync(file);
 		console.log(`removed ${relative(app, file)}: its binding.gyp builds nothing here`);
