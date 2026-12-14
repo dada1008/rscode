@@ -19,7 +19,7 @@ import { assertMontereyMachO } from './macos-monterey.ts';
 const root = process.cwd();
 const ref = process.env.REF ?? join(process.env.HOME!, 'Developer/vscode-ref-1.150.0');
 const extensionsDir = process.env.VSCODE_GPUI_EXTENSIONS ?? join(ref, 'extensions');
-const out = process.env.OUT ?? join(root, 'native/target/RSCode.app');
+const out = process.env.OUT ?? join(root, process.env.MONTEREY === '1' ? 'native/target/RSCode-Monterey.app' : 'native/target/RSCode.app');
 const identity = process.env.IDENTITY ?? '-';
 // VS Code's target platform names (darwin-arm64, darwin-x64), as stores/mod.rs CURRENT_TARGET_PLATFORM and the update feeds.
 const platform = process.platform;
@@ -98,7 +98,7 @@ for (const file of machO.filter(file => file.endsWith('.node'))) {
 		const args = [`--arch=${arch}`];
 		// Match the embedded Node 24 ABI and use the locally patched headers, not official 13.5-targeted headers.
 		if (monterey) args.push(`--target=${nodeVersion}`, `--nodedir=${nodeSource}`);
-		await rebuildNativeModule(file, app, copiedEntries, args);
+		await rebuildNativeModule(file, app, copiedEntries, args, monterey);
 		if (!existsSync(file)) continue;
 		// kerberos's binding.gyp builds x86_64 and arm64 on an arm64 host.
 		if ((await Bun.$`lipo -archs ${file}`.text()).trim() !== machOArch) {
@@ -140,7 +140,7 @@ const plist = {
 	CFBundleDocumentTypes: reference.CFBundleDocumentTypes,
 	CFBundleURLTypes: [{ CFBundleTypeRole: 'Viewer', CFBundleURLName: product.nameLong, CFBundleURLSchemes: [product.urlProtocol] }],
 	LSApplicationCategoryType: 'public.app-category.developer-tools',
-	// libghostty-vt builds for macOS 13.0 at the least: Ghostty's Config.zig forces it on a macOS host.
+	// Normal builds retain the upstream floor; the Monterey build checks every Mach-O first.
 	LSMinimumSystemVersion: monterey ? '12.0' : '13.0',
 	NSHighResolutionCapable: true,
 	NSSupportsAutomaticGraphicsSwitching: true,

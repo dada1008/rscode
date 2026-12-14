@@ -36,6 +36,7 @@ diff --git a/src/build/Config.zig b/src/build/Config.zig
 +        .os_version_min = os_version_min,
      });
  }
+ 
 diff --git a/src/build/GhosttyLib.zig b/src/build/GhosttyLib.zig
 --- a/src/build/GhosttyLib.zig
 +++ b/src/build/GhosttyLib.zig
