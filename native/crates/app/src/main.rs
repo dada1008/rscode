@@ -210,6 +210,7 @@ fn main() -> anyhow::Result<()> {
         config::registry::use_stable_quality();
     }
     encoding_guess::set_app_root(&app_root);
+    encoding_guess::set_runtime(runtime);
     languages::set_app_root(&app_root);
     treesitter::set_module_cache_directory(user_data.join("CachedData/tree-sitter"));
     // code.sh runs the binary with `ELECTRON_RUN_AS_NODE=1` for cli.js.
